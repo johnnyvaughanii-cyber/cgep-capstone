@@ -112,3 +112,11 @@ resource "aws_iam_role_policy_attachment" "lambda_xray" {
   role       = aws_iam_role.lambda.name
   policy_arn = "arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess"
 }
+
+# GAP-08: API access log destination, encrypted with the customer-managed key.
+# HIPAA 164.312(b).
+resource "aws_cloudwatch_log_group" "api_access" {
+  name              = "/aws/apigateway/${local.name_prefix}-access"
+  retention_in_days = 365
+  kms_key_id        = aws_kms_key.phi.arn
+}
