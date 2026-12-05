@@ -32,12 +32,12 @@ The workload exists to collect patient intake data, so PHI is in scope from the 
 
 Partial gaps, documented in OSCAL:
 
-- **GAP-06:** A dead-letter queue only applies to asynchronous invocations, and API Gateway calls the Lambda synchronously. Reserved concurrency is set if the account's concurrency quota allows it. Otherwise it's documented.
+- **GAP-06:** A dead-letter queue only applies to asynchronous invocations, and API Gateway calls the Lambda synchronously. The account's Lambda concurrency limit is 10, and AWS keeps at least 10 unreserved, so reserved concurrency can't be set in this account.
 - **GAP-08:** AWS WAF doesn't attach to API Gateway HTTP APIs. Stage throttling is the compensating control.
 
 ## Layers
 
-1. **Terraform baseline** (`terraform/`): `kms.tf`, `evidence-vault.tf`, `cloudtrail.tf`, `oidc-trust.tf`, `hardening.tf`. Reuses the GitHub OIDC provider already in the account.
+1. **Terraform baseline** (`terraform/`): `kms.tf`, `hardening.tf`, `cloudtrail.tf`, `evidence-vault.tf`, `backend.tf`. The state bucket and the 2 pipeline roles sit in `bootstrap/`, which an administrator applies by hand, so the pipeline can't change its own permissions. Both roles reuse the GitHub OIDC provider already in the account.
 2. **Policy suite** (`policies/`): 6 Rego policies, each with HIPAA metadata and passing and failing tests.
 3. **Pipeline** (`.github/workflows/grc-gate.yml`): plan, policy check, apply on merge, Cosign sign, upload to the vault.
 4. **OSCAL** (`oscal/`): component definition and profile, evidence links to vault objects, validated with `trestle`.
