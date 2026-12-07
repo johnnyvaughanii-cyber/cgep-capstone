@@ -151,6 +151,9 @@ data "archive_file" "handler" {
   type        = "zip"
   source_file = "${path.module}/lambda/handler.py"
   output_path = "${path.module}/lambda/handler.zip"
+
+  # Same file permissions on Windows and Linux, so the zip hash matches in CI.
+  output_file_mode = "0666"
 }
 
 resource "aws_iam_role" "lambda" {
