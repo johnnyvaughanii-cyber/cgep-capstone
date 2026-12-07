@@ -1,0 +1,171 @@
+# grc-gate: the capstone pipeline.
+# Pull requests: plan (read-only role), policy gate, tfsec scan, signed evidence.
+# Merge to main: same checks with the apply role, then apply, sign, and upload
+# the evidence bundle to the Object Lock vault.
+name: grc-gate
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write   # AWS OIDC and Cosign keyless signing
+
+concurrency:
+  group: grc-gate-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  TF_VERSION: 1.15.8
+  CONFTEST_VERSION: 0.69.0
+  TFSEC_VERSION: v1.28.14
+
+jobs:
+  grc-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ github.event_name == 'push' && vars.AWS_APPLY_ROLE_ARN || vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Terraform plan
+        working-directory: terraform
+        run: |
+          set -o pipefail
+          mkdir -p ../evidence
+          terraform init -input=false -no-color
+          # The plan role is read-only, so pull request plans don't take the state lock.
+          LOCK_FLAG=""
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then LOCK_FLAG="-lock=false"; fi
+          terraform plan -input=false -no-color $LOCK_FLAG -out=tfplan | tee ../evidence/plan.txt
+          terraform show -json tfplan > ../evidence/plan.json
+
+      - name: Install Conftest
+        run: |
+          wget -q "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz"
+          tar xzf "conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz" conftest
+          sudo mv conftest /usr/local/bin
+          conftest --version
+
+      - name: Policy unit tests
+        run: conftest verify --policy policies --no-color
+
+      - name: Policy gate (HIPAA)
+        run: |
+          set -o pipefail
+          conftest test evidence/plan.json --policy policies --all-namespaces --no-color --output json \
+            | tee evidence/conftest-results.json || echo "GATE_FAILED=true" >> "$GITHUB_ENV"
+
+      - name: tfsec scan
+        if: always()
+        run: |
+          curl -fsSL "https://github.com/aquasecurity/tfsec/releases/download/${TFSEC_VERSION}/tfsec-linux-amd64" -o tfsec
+          sudo install tfsec /usr/local/bin/tfsec
+          mkdir -p evidence
+          tfsec terraform --format sarif --out evidence/tfsec.sarif || true
+          tfsec terraform --minimum-severity HIGH --no-colour || echo "SCAN_FAILED=true" >> "$GITHUB_ENV"
+
+      - name: Terraform apply (merge to main only)
+        if: github.event_name == 'push' && env.GATE_FAILED != 'true' && env.SCAN_FAILED != 'true'
+        working-directory: terraform
+        run: |
+          set -o pipefail
+          terraform apply -input=false -no-color tfplan | tee ../evidence/apply.txt
+
+      - name: Record run metadata
+        if: always()
+        run: |
+          mkdir -p evidence
+          jq -n \
+            --arg repository "$GITHUB_REPOSITORY" \
+            --arg commit "$GITHUB_SHA" \
+            --arg ref "$GITHUB_REF" \
+            --arg event "$GITHUB_EVENT_NAME" \
+            --arg actor "$GITHUB_ACTOR" \
+            --arg run_id "$GITHUB_RUN_ID" \
+            --arg run_attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg run_url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --arg gate_failed "${GATE_FAILED:-false}" \
+            --arg scan_failed "${SCAN_FAILED:-false}" \
+            --arg captured_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '$ARGS.named' > evidence/run.json
+          cat evidence/run.json
+
+      - name: Bundle evidence and hash it
+        if: always()
+        run: |
+          tar czf evidence-bundle.tar.gz evidence/
+          sha256sum evidence-bundle.tar.gz > evidence-bundle.tar.gz.sha256
+          cat evidence-bundle.tar.gz.sha256
+
+      - name: Install Cosign
+        if: always()
+        uses: sigstore/cosign-installer@v3
+
+      - name: Cosign sign (keyless)
+        if: always()
+        run: |
+          cosign sign-blob --yes \
+            --bundle evidence-bundle.tar.gz.sig.bundle \
+            evidence-bundle.tar.gz
+
+      - name: Upload evidence to the vault (merge to main only)
+        if: always() && github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          VAULT=$(terraform -chdir=terraform output -raw evidence_vault_name)
+          PREFIX="runs/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          echo '{}' > receipt.json
+          for f in evidence-bundle.tar.gz evidence-bundle.tar.gz.sha256 evidence-bundle.tar.gz.sig.bundle; do
+            VERSION=$(aws s3api put-object --bucket "$VAULT" --key "$PREFIX/$f" --body "$f" \
+              --checksum-algorithm SHA256 --query VersionId --output text)
+            jq --arg k "$PREFIX/$f" --arg v "$VERSION" '.objects += [{key: $k, version_id: $v}]' receipt.json > receipt.tmp
+            mv receipt.tmp receipt.json
+          done
+          jq --arg vault "$VAULT" --arg sha256 "$(cut -d' ' -f1 evidence-bundle.tar.gz.sha256)" \
+            '. + {vault: $vault, bundle_sha256: $sha256}' receipt.json > receipt.tmp
+          mv receipt.tmp receipt.json
+          cat receipt.json
+
+      - name: Upload evidence artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: grc-evidence-${{ github.run_id }}
+          retention-days: 30
+          if-no-files-found: ignore
+          path: |
+            evidence/
+            evidence-bundle.tar.gz
+            evidence-bundle.tar.gz.sha256
+            evidence-bundle.tar.gz.sig.bundle
+            receipt.json
+
+      - name: Fail if the gate failed
+        if: always()
+        run: |
+          FAIL=0
+          if [ "${GATE_FAILED:-false}" = "true" ]; then
+            echo "HIPAA policy violations. See evidence/conftest-results.json."
+            FAIL=1
+          fi
+          if [ "${SCAN_FAILED:-false}" = "true" ]; then
+            echo "tfsec found HIGH or CRITICAL issues. See evidence/tfsec.sarif."
+            FAIL=1
+          fi
+          if [ "$FAIL" -eq 1 ]; then exit 1; fi
+          echo "Gate passed: HIPAA policies and tfsec."

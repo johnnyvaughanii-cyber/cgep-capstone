@@ -59,7 +59,8 @@ resource "aws_subnet" "public" {
   vpc_id                  = aws_vpc.main.id
   cidr_block              = "10.42.${count.index}.0/24"
   availability_zone       = data.aws_availability_zones.available.names[count.index]
-  map_public_ip_on_launch = true
+  # Nothing runs in the public subnets, so nothing needs a public IP on launch.
+  map_public_ip_on_launch = false
 
   tags = { Name = "${local.name_prefix}-public-${count.index}" }
 }
@@ -150,6 +151,9 @@ data "archive_file" "handler" {
   type        = "zip"
   source_file = "${path.module}/lambda/handler.py"
   output_path = "${path.module}/lambda/handler.zip"
+
+  # Same file permissions on Windows and Linux, so the zip hash matches in CI.
+  output_file_mode = "0666"
 }
 
 resource "aws_iam_role" "lambda" {
@@ -175,6 +179,9 @@ resource "aws_iam_role_policy" "lambda_inline" {
   name = "intake-data-access"
   role = aws_iam_role.lambda.id
 
+  # The uploads/* object wildcard is required: object keys are random UUIDs.
+  # tfsec flags any wildcard here; the GAP-07 Rego policy still blocks wildcard actions.
+  #tfsec:ignore:aws-iam-no-policy-wildcards
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
